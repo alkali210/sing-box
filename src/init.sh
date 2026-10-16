@@ -93,6 +93,13 @@ is_caddyfile=$is_caddy_dir/Caddyfile
 is_caddy_conf=$is_caddy_dir/$author
 is_systemd=$(type -P systemctl)
 is_openrc=$(type -P rc-service)
+
+# Traffic accounting also works while the proxy core is stopped or unavailable.
+if [[ $args == traffic || $args == traffic\ * ]]; then
+    load traffic.sh
+    traffic_main ${args#traffic}
+    exit $?
+fi
 if [[ $is_systemd ]]; then
     is_caddy_service=$(systemctl list-units --full -all | grep caddy.service)
 elif [[ $is_openrc ]]; then

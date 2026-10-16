@@ -25,6 +25,7 @@
 - 一键启用 BBR
 - 一键更改伪装网站
 - 一键更改 (端口/UUID/密码/域名/路径/加密方式/SNI/等...)
+- 可选的整机月度出站流量统计与配额保护（vnStat 2）
 - 还有更多...
 
 # 设计理念
@@ -44,6 +45,25 @@
 # 文档
 
 安装及使用：https://233boy.com/sing-box/sing-box-script/
+
+# 月度出站流量保护
+
+默认关闭。启用后按指定网卡统计整机月度出站流量（TX），每分钟检查一次；达到额度或统计异常时停止 sing-box，并阻止启动。新账期需手动启动，SSH 等其他服务不受影响。统计存在延迟，请预留流量余量。
+
+以 root 操作，需安装 vnStat 2+、jq、flock、ip，并使用 systemd 或 OpenRC。Debian/Ubuntu 可执行 `apt-get install -y vnstat jq util-linux iproute2`。
+
+将 `eth0` 替换为实际公网网卡，额度按需调整：
+
+```bash
+sing-box traffic enable eth0 900GB       # 启用保护，不自动启动 sing-box
+sing-box traffic                        # 查看本账期用量和额度
+sing-box traffic limit 850GB             # 修改额度，保留已用量
+sing-box traffic used 120GB              # 按服务商账单校准本账期已用 TX
+sing-box traffic check                   # 立即检查并执行保护
+sing-box traffic disable                 # 关闭保护，保留 vnStat 历史
+```
+
+流量值使用整数和单位，如 `900GB`、`1TiB`（GB 为十进制，GiB 为二进制）。vnStat 从开始监控后累计，首次启用可用 `traffic used` 补齐本账期用量；校准值仅对当前账期有效，账期跟随 vnStat 设置。
 
 # 帮助
 
@@ -98,6 +118,14 @@ Usage: sing-box [options]... [args]...
    start, stop, restart [caddy]                    启动, 停止, 重启
    t, test                                         测试运行
    reinstall                                       重装脚本
+
+流量配额:
+   traffic [status]                                查看本账期出站流量及配额
+   traffic enable <interface> <limit>              启用配额，例如 eth0 900GB
+   traffic limit <limit>                           修改配额，不清零用量
+   traffic used <current-period-provider-tx>       校准本账期已用 TX
+   traffic check                                   立即检查并执行保护
+   traffic disable                                 关闭保护，保留 vnStat 历史
 
 测试:
    debug [name]                                    显示一些 debug 信息, 仅供参考

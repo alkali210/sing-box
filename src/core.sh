@@ -694,6 +694,24 @@ uninstall() {
     else
         ask string y "是否卸载 ${is_core_name}? [y]:"
     fi
+    if ! declare -F traffic_remove_jobs >/dev/null; then
+        load systemd.sh || return 1
+    fi
+    traffic_remove_jobs || {
+        warn "无法移除流量配额任务，已取消卸载"
+        return 1
+    }
+    local traffic_file=${is_traffic_file:-/var/lib/sing-box/traffic.json}
+    if [[ -e $traffic_file || -L $traffic_file ]]; then
+        (
+            flock -x 9 || exit 1
+            rm -f "$traffic_file"
+        ) 9>"$traffic_file.lock" || {
+            warn "无法移除流量配额状态，已取消卸载"
+            return 1
+        }
+        # Keep the lock inode: another quota command may already be waiting on it.
+    fi
     manage stop &>/dev/null
     manage disable &>/dev/null
     rm -rf $is_core_dir $is_log_dir $is_sh_bin ${is_sh_bin/$is_core/sb}
@@ -719,9 +737,21 @@ uninstall() {
     msg "反馈问题) $(msg_ul https://github.com/${is_sh_repo}/issues)\n"
 }
 
+# Check quota before any managed or diagnostic core startup.
+traffic_core_guard() {
+    local traffic_file=${is_traffic_file:-/var/lib/sing-box/traffic.json}
+    [[ -e $traffic_file || -L $traffic_file ]] || return 0
+    if ! declare -F traffic_guard >/dev/null; then
+        . "$is_sh_dir/src/traffic.sh" || return 1
+    fi
+    traffic_guard
+}
+
 # manage run status
 manage() {
     [[ $is_dont_auto_exit ]] && return
+    local is_manage_status=0
+    unset is_test_run is_traffic_refused
     case $1 in
     1 | start)
         is_do=start
@@ -754,20 +784,28 @@ manage() {
         is_do_name_msg=$is_core_name
         ;;
     esac
+    if [[ $is_do_name == "$is_core" && ( $is_do == start || $is_do == restart ) ]]; then
+        traffic_core_guard || {
+            is_traffic_refused=1
+            return 1
+        }
+    fi
     if [[ $is_systemd ]]; then
-        systemctl $is_do $is_do_name 2>/dev/null
+        systemctl $is_do $is_do_name 2>/dev/null || is_manage_status=$?
     elif [[ $is_openrc ]]; then
         case $is_do in
         enable)
-            rc-update add $is_do_name default 2>/dev/null
+            rc-update add $is_do_name default 2>/dev/null || is_manage_status=$?
             ;;
         disable)
-            rc-update del $is_do_name default 2>/dev/null
+            rc-update del $is_do_name default 2>/dev/null || is_manage_status=$?
             ;;
         *)
-            rc-service $is_do_name $is_do 2>/dev/null
+            rc-service $is_do_name $is_do 2>/dev/null || is_manage_status=$?
             ;;
         esac
+    else
+        return 1
     fi
     [[ $is_test_run && ! $is_new_install ]] && {
         sleep 2
@@ -782,6 +820,7 @@ manage() {
             }
         fi
     }
+    return "$is_manage_status"
 }
 
 # add a config
@@ -1312,7 +1351,7 @@ get() {
         ;;
     reinstall)
         is_install_sh=$(cat $is_sh_dir/install.sh)
-        uninstall
+        uninstall || return 1
         bash <<<$is_install_sh
         ;;
     test-run)
@@ -1325,10 +1364,14 @@ get() {
         fi
         is_no_manage_msg=1
         if [[ ! $(pgrep -f $is_core_bin) ]]; then
+            traffic_core_guard || return 1
             _yellow "\n测试运行 $is_core_name ..\n"
-            manage start &>/dev/null
+            manage start &>/dev/null || {
+                [[ $is_traffic_refused ]] && return 1
+            }
             if [[ $is_run_fail == $is_core ]]; then
                 _red "$is_core_name 运行失败信息:"
+                traffic_core_guard || return 1
                 $is_core_bin run -c $is_config_json -C $is_conf_dir
             else
                 _green "\n测试通过, 已启动 $is_core_name ..\n"
@@ -1616,7 +1659,7 @@ is_main_menu() {
         ;;
     5)
         ask list is_do_manage "启动 停止 重启"
-        manage $REPLY &
+        manage "$REPLY" || return 1
         msg "\n管理状态执行: $(_green $is_do_manage)\n"
         ;;
     6)
@@ -1666,6 +1709,10 @@ is_main_menu() {
 # check prefer args, if not exist prefer args and show main menu
 main() {
     case $1 in
+    traffic)
+        load traffic.sh || return 1
+        traffic_main "${@:2}"
+        ;;
     a | add | gen | no-auto-tls)
         [[ $1 == 'gen' ]] && is_gen=1
         [[ $1 == 'no-auto-tls' ]] && is_no_auto_tls=1
@@ -1788,7 +1835,7 @@ main() {
         ;;
     start | stop | r | restart)
         [[ $2 && $2 != 'caddy' ]] && err "无法识别 ($2), 请使用: $is_core $1 [caddy]"
-        manage $1 $2 &
+        manage "$1" "$2"
         ;;
     t | test)
         get test-run
