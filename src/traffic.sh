@@ -368,6 +368,21 @@ traffic_update_sample() {
         traffic_error '校准后的 TX 超出精确范围，拒绝继续。'
         return 1
     fi
+    # Keep the subscription header and its freshness bound in the same atomic snapshot.
+    local until=$((traffic_updated + traffic_freshness)) billed=$traffic_used remaining
+    if ((until > traffic_period_end)); then until=$traffic_period_end; fi
+    if ((billed > traffic_limit)); then billed=$traffic_limit; fi
+    remaining=$(traffic_remaining)
+    if ((remaining >= 1000000000)); then
+        printf -v remaining '%d.%02d GB' "$((remaining / 1000000000))" "$((remaining / 10000000 % 100))"
+    elif ((remaining >= 1000000)); then
+        remaining="$((remaining / 1000000)) MB"
+    else
+        remaining="$remaining B"
+    fi
+    traffic_state=$(jq -c --argjson until "$until" --arg remaining "$remaining" \
+        --arg header "upload=0; download=$billed; total=$traffic_limit" \
+        '.subscription={valid_until:$until,header:$header,remaining:$remaining}' <<<"$traffic_state") || return 1
     traffic_write_state
 }
 
@@ -400,7 +415,7 @@ traffic_guard_locked() {
     local result=0
     traffic_evaluate || result=$?
     if ((result == 2)); then
-        traffic_error "拒绝启动：接口 $traffic_iface 本账期 TX $traffic_used B 已达到配额 $traffic_limit B。"
+        traffic_error "拒绝启动：接口 $traffic_iface 本账期 TX $(traffic_format_bytes "$traffic_used") B 已达到配额 $(traffic_format_bytes "$traffic_limit") B。"
     fi
     return "$result"
 }
@@ -415,7 +430,7 @@ traffic_check_locked() {
     local result=0
     traffic_evaluate || result=$?
     if ((result == 2)); then
-        printf '流量保护：%s 本账期 TX %s B 已达到配额 %s B。\n' "$traffic_iface" "$traffic_used" "$traffic_limit" >&2
+        printf '流量保护：%s 本账期 TX %s B 已达到配额 %s B。\n' "$traffic_iface" "$(traffic_format_bytes "$traffic_used")" "$(traffic_format_bytes "$traffic_limit")" >&2
     fi
     return "$result"
 }
@@ -435,6 +450,27 @@ traffic_check() (
     traffic_stop_core
 )
 
+traffic_remaining() {
+    if ((traffic_used >= traffic_limit)); then
+        printf '0'
+    else
+        printf '%s' "$((traffic_limit - traffic_used))"
+    fi
+}
+
+traffic_format_bytes() {
+    local sign= value=$1 out=
+    if [[ $value == -* ]]; then
+        sign=-
+        value=${value#-}
+    fi
+    while ((${#value} > 3)); do
+        out=",${value: -3}$out"
+        value=${value%???}
+    done
+    printf '%s%s%s' "$sign" "$value" "$out"
+}
+
 traffic_print_status() {
     local start end updated zone=${TZ:-服务器本地时区}
     if ((traffic_utc)); then zone=UTC; fi
@@ -447,12 +483,13 @@ traffic_print_status() {
         end=$(date -d "@$traffic_period_end" '+%F %T %Z')
         updated=$(date -d "@$traffic_updated" '+%F %T %Z')
     fi
-    printf '月度出站流量保护：已启用（达到配额自动停止 sing-box）\n接口：%s（整张接口，仅 TX，不计 RX）\n' "$traffic_iface"
-    printf '本账期已用 TX：%s B；配额：%s B\nvnStat 月 TX：%s B；本期校准：%s B\n' "$traffic_used" "$traffic_limit" "$traffic_raw" "$traffic_correction"
+    printf '月度出站流量保护：已启用\n接口：%s\n' "$traffic_iface"
+    printf '本账期已用 TX：%s B；配额：%s B\nvnStat 月 TX：%s B；本期校准：%s B\n' \
+        "$(traffic_format_bytes "$traffic_used")" "$(traffic_format_bytes "$traffic_limit")" \
+        "$(traffic_format_bytes "$traffic_raw")" "$(traffic_format_bytes "$traffic_correction")"
+    printf '本账期剩余 TX：%s B\n' "$(traffic_format_bytes "$(traffic_remaining)")"
     printf '账期：[%s, %s)；MonthRotate=%s（%s）\n最后保存的计数：%s\n' "$start" "$end" "$traffic_rotate" "$zone" "$updated"
-    if ((traffic_used >= traffic_limit)); then printf '状态：已达配额，后续启动将被拒绝。\n'; else printf '状态：未达配额；不会自动启动已停止的 sing-box。\n'; fi
-    printf '精度提示：GB=10^9 B，GiB=2^30 B。每 60 秒检查持久化数据库，另有 vnStat 保存延迟；不是硬实时计费，请预留余量。\n'
-    printf '首次监控不追溯历史流量；可用 traffic used <供应商本账期已用TX> 校准，仅本账期有效。跨账期只解除启动限制，不自动重启。\n'
+    if ((traffic_used >= traffic_limit)); then printf '状态：已达配额\n'; else printf '状态：未达配额\n'; fi
 }
 
 traffic_status_locked() {
@@ -478,7 +515,6 @@ traffic_enable_commit() {
     ') || return 1
     traffic_write_state || return 1
     traffic_enabled=true traffic_correction=0 traffic_used=$traffic_raw
-    printf '流量保护已启用；未启动 sing-box。\n'
     traffic_print_status
     return 0
 }
@@ -515,7 +551,7 @@ traffic_adjust_locked() {
     [[ $traffic_enabled == true ]] || { traffic_error '流量保护未启用。'; return 1; }
     if [[ $action == limit ]]; then
         traffic_limit=$bytes
-        traffic_state=$(jq -c --argjson bytes "$bytes" '.limit_bytes=$bytes' <<<"$traffic_state") || return 1
+        traffic_state=$(jq -c --argjson bytes "$bytes" '.limit_bytes=$bytes | del(.subscription)' <<<"$traffic_state") || return 1
         traffic_write_state || return 1
     fi
     traffic_snapshot || return 1
@@ -533,13 +569,17 @@ traffic_delete_state() {
 }
 
 traffic_disable_operation() {
+    local is_caddy_dir=${is_caddy_dir:-/etc/caddy}
+    if [[ -f $is_caddy_dir/sites/sing-box-subscription.conf ]]; then
+        . "$is_sh_dir/src/subscription.sh" && subscription_disable || return 1
+    fi
     traffic_load_hooks || return 1
     traffic_without_lock traffic_remove_jobs || {
         traffic_error '流量检查任务移除失败，保留原策略以免错误放行；请修复服务管理器后重试。'
         return 1
     }
     traffic_locked traffic_delete_state || return 1
-    printf '月度出站流量保护：已禁用。未启动 sing-box，未删除 vnStat 历史，也未停止 vnstat 服务。\n'
+    printf '月度出站流量保护：已禁用。\n'
 }
 
 traffic_usage() {

@@ -54,11 +54,27 @@ allow() { traffic_guard >/dev/null 2>&1 || { echo "FAIL: $1 (unexpected refusal)
 deny() { if traffic_guard >/dev/null 2>&1; then echo "FAIL: $1 (unexpected permission)"; exit 1; fi; }
 pass() { printf 'PASS: %s\n' "$1"; }
 
+[[ $(traffic_format_bytes -1234567) == '-1,234,567' ]]
+[[ $(traffic_format_bytes 1000) == '1,000' ]]
+[[ $(traffic_format_bytes 0) == '0' ]]
+
 setup
 allow 'below quota'
+[[ $(jq -r '.subscription.header' "$is_traffic_file") == 'upload=0; download=10; total=100' ]]
 fixture 100
 deny 'exact quota boundary'
+fixture 101
+deny 'over quota'
+[[ $(jq -r '.subscription.header' "$is_traffic_file") == 'upload=0; download=100; total=100' ]]
+[[ $(jq -r '.subscription.remaining' "$is_traffic_file") == '0 B' ]]
+[[ $(traffic_main status) == *'剩余 TX：0 B'* ]]
 pass 'TX < quota allowed; TX == quota refused regardless of RX'
+
+setup
+traffic_main limit 900GB >/dev/null
+traffic_main used 120GB >/dev/null
+[[ $(jq -r '.subscription.remaining' "$is_traffic_file") == '780.00 GB' ]]
+pass 'Clash label follows the calibrated balance'
 
 setup
 traffic_main limit 1GB >/dev/null
@@ -112,6 +128,7 @@ pass 'malformed policy cannot silently disable protection'
 setup
 traffic_main used 80B >/dev/null
 allow 'calibrated current usage'
+[[ $(jq -r '.subscription.header' "$is_traffic_file") == 'upload=0; download=80; total=100' ]]
 fixture 30
 deny 'provider correction plus subsequent traffic'
 pass 'provider calibration retains subsequent TX increments'
@@ -128,6 +145,7 @@ traffic_main used 80B >/dev/null
 export TEST_NOW=1794834000
 fixture 1 11
 allow 'new cycle starts without prior correction'
+[[ $(jq -r '.subscription.header' "$is_traffic_file") == 'upload=0; download=1; total=100' ]]
 pass 'provider correction expires in the next billing period'
 
 rm -f "$is_traffic_file"

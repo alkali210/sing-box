@@ -11,6 +11,7 @@ caddy_config() {
 # https://caddyserver.com/docs/caddyfile/options
 {
   admin off
+  import $is_caddy_dir/sites/*.global
   http_port $is_http_port
   https_port $is_https_port
 }

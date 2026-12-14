@@ -26,6 +26,7 @@
 - 一键更改伪装网站
 - 一键更改 (端口/UUID/密码/域名/路径/加密方式/SNI/等...)
 - 可选的整机月度出站流量统计与配额保护（vnStat 2）
+- Clash Verge Rev / Mihomo 订阅可在节点名中显示本账期剩余流量
 - 还有更多...
 
 # 设计理念
@@ -64,6 +65,26 @@ sing-box traffic disable                 # 关闭保护，保留 vnStat 历史
 ```
 
 流量值使用整数和单位，如 `900GB`、`1TiB`（GB 为十进制，GiB 为二进制）。vnStat 从开始监控后累计，首次启用可用 `traffic used` 补齐本账期用量；校准值仅对当前账期有效，账期跟随 vnStat 设置。
+
+# Clash 客户端显示剩余流量
+
+适用于本脚本默认生成的单用户 VLESS Reality TCP 节点。使用服务器公网 IPv4，无需域名。支持 Azure 等通过地址映射提供公网 IP 的主机，脚本会设置 Caddy 的 `default_sni`，让未发送 SNI 的客户端也能获得对应证书。先按上节启用流量保护，确认 `sing-box traffic` 显示的网卡、额度和已用量正确。达到额度时会停止 sing-box。
+
+在防火墙和安全组放行 TCP 80 和 8443。Caddy 使用 80 端口完成 Let's Encrypt 短期 IP 证书验证和续期，8443 提供 HTTPS 订阅。没有安装 Caddy 时，脚本会自动安装。已有 Caddy 需由本脚本管理并支持 ACME 的 `profile shortlived`，本地测试版本为 2.11.4。启用和撤销订阅会重启 Caddy，短暂影响它托管的其他站点。
+
+```bash
+# 将示例 IP 换成服务器公网 IPv4。只有一个符合条件的节点时自动选择
+sing-box subscription enable 203.0.113.10
+
+# 有多个符合条件的节点时，改用下面的命令指定 /etc/sing-box/conf 中的文件
+sing-box subscription enable 203.0.113.10 VLESS-REALITY-12345.json
+```
+
+复制输出的 HTTPS 链接，在 FlClash 或 Clash Verge Rev 中作为远程配置导入并启用，建议设置定时更新。首次签发证书可能需要几分钟，失败时检查 Caddy 日志和端口。订阅包含一个节点和一个默认走该节点的全局匹配规则。支持流量信息的订阅卡片可显示已用量和总量，代理列表中的节点名显示如 `sing-box · 剩余 780.00 GB`。单独导入原来的分享链接不会更新余额。
+
+数据取自整张网卡本账期校准后的 TX，所有用户共享。订阅通过 `Subscription-Userinfo` 报告已用量和额度，超额时按额度显示，剩余为零。余额随订阅刷新，另有 vnStat 写入和每分钟检查的延迟。统计过期或跨期尚未更新时订阅请求会失败，客户端可能保留上次结果。
+
+链接包含访问密钥，请勿分享。节点配置在发布时复制，流量数据动态更新。修改、删除节点前请执行 `sing-box subscription disable` 撤销链接，需要时重新发布并导入新链接。撤销链接不会使已下载的节点凭据失效。关闭流量保护或卸载时也会撤销订阅。
 
 # 帮助
 
@@ -125,7 +146,9 @@ Usage: sing-box [options]... [args]...
    traffic limit <limit>                           修改配额，不清零用量
    traffic used <current-period-provider-tx>       校准本账期已用 TX
    traffic check                                   立即检查并执行保护
-   traffic disable                                 关闭保护，保留 vnStat 历史
+   traffic disable                                 关闭保护并撤销订阅，保留 vnStat 历史
+   subscription enable <IPv4> [节点文件名]         发布 Clash 订阅
+   subscription disable                            撤销 Clash 订阅
 
 测试:
    debug [name]                                    显示一些 debug 信息, 仅供参考

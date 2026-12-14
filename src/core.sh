@@ -694,6 +694,9 @@ uninstall() {
     else
         ask string y "是否卸载 ${is_core_name}? [y]:"
     fi
+    if [[ -f $is_caddy_dir/sites/sing-box-subscription.conf ]]; then
+        load traffic.sh && load subscription.sh && subscription_main disable || return 1
+    fi
     if ! declare -F traffic_remove_jobs >/dev/null; then
         load systemd.sh || return 1
     fi
@@ -1195,6 +1198,16 @@ get() {
         is_lower=${2,,}
         net=
         is_users="users:[{uuid:\"$uuid\"}]"
+        # tmp tls key
+        is_tls_cer=$is_core_dir/bin/tls.cer
+        is_tls_key=$is_core_dir/bin/tls.key
+        [[ ! -f $is_tls_cer || ! -f $is_tls_key ]] && {
+            is_tls_tmp=${is_tls_key/key/tmp}
+            $is_core_bin generate tls-keypair tls -m 456 >$is_tls_tmp
+            awk '/BEGIN PRIVATE KEY/,/END PRIVATE KEY/' $is_tls_tmp >$is_tls_key
+            awk '/BEGIN CERTIFICATE/,/END CERTIFICATE/' $is_tls_tmp >$is_tls_cer
+            rm $is_tls_tmp
+        }
         is_tls_json='tls:{enabled:true,alpn:["h3"],key_path:"'$is_tls_key'",certificate_path:"'$is_tls_cer'"}'
         case $is_lower in
         vmess*)
@@ -1709,6 +1722,10 @@ is_main_menu() {
 # check prefer args, if not exist prefer args and show main menu
 main() {
     case $1 in
+    subscription)
+        load traffic.sh && load subscription.sh || return 1
+        subscription_main "${@:2}"
+        ;;
     traffic)
         load traffic.sh || return 1
         traffic_main "${@:2}"
